@@ -34,17 +34,43 @@ export default function EvidenceAnalysis({ onDraftFIR }: EvidenceAnalysisProps) 
     const { getRootProps, getInputProps, isDragActive } = useDropzone({
         onDrop,
         accept: {
-            'image/*': ['.png', '.jpg', '.jpeg'],
-            'video/*': ['.mp4', '.mov', '.webm']
+            'image/*': ['.png', '.jpg', '.jpeg', '.gif', '.webp'],
+            'video/*': ['.mp4', '.mov', '.webm', '.avi', '.mkv']
         },
-        maxSize: 15 * 1024 * 1024, // 15MB limit for inline processing to be safe
+        maxSize: 15 * 1024 * 1024, // 15MB limit
         multiple: false,
-        disabled: isAnalyzing
+        disabled: isAnalyzing,
+        onDropRejected: (fileRejections) => {
+            if (fileRejections.length > 0) {
+                const rejection = fileRejections[0];
+                if (rejection.errors[0].code === 'file-too-large') {
+                    setError(`File is too large. Maximum size is 15MB. Your file is ${(rejection.file.size / 1024 / 1024).toFixed(2)}MB.`);
+                } else if (rejection.errors[0].code === 'file-invalid-type') {
+                    setError(`Unsupported file type: ${rejection.file.type}. Please upload MP4, MOV, WEBM, JPG, or PNG.`);
+                } else {
+                    setError(rejection.errors[0].message);
+                }
+            }
+        }
     });
 
     const analyzeMedia = async (mediaFile: File) => {
         setIsAnalyzing(true);
+        setError(null);
         try {
+            // Validate file type before sending
+            const validTypes = ['image/png', 'image/jpeg', 'image/jpg', 'video/mp4', 'video/quicktime', 'video/webm'];
+            if (!validTypes.includes(mediaFile.type)) {
+                throw new Error(`Unsupported file type: ${mediaFile.type}. Please upload MP4, MOV, WEBM, JPG, or PNG.`);
+            }
+
+            // Validate file size
+            if (mediaFile.size > 15 * 1024 * 1024) {
+                throw new Error(`File is too large. Maximum size is 15MB. Your file is ${(mediaFile.size / 1024 / 1024).toFixed(2)}MB.`);
+            }
+
+            console.log(`[Frontend] Uploading evidence file: ${mediaFile.name} (${(mediaFile.size / 1024 / 1024).toFixed(2)}MB, ${mediaFile.type})`);
+
             const formData = new FormData();
             formData.append('media', mediaFile);
 
@@ -53,40 +79,49 @@ export default function EvidenceAnalysis({ onDraftFIR }: EvidenceAnalysisProps) 
                 body: formData,
             });
 
+            console.log(`[Frontend] Backend responded with status: ${res.status}`);
+
             if (!res.ok) {
-                let errorMessage = 'Failed to analyze evidence. The backend system might be offline.';
+                let errorMessage = 'Failed to analyze evidence.';
                 try {
                     const errorData = await res.json();
-                    errorMessage = errorData.error || errorMessage;
+                    errorMessage = errorData.error || `Server Error (${res.status})`;
+                    console.error('[Frontend] Backend error:', errorData);
                 } catch (parseError) {
-                    errorMessage = `Server Error (${res.status}): Make sure you completely RESTARTED your backend terminal.`;
+                    errorMessage = `Server Error (${res.status}): ${res.statusText}. Please check if your backend is running.`;
                 }
                 throw new Error(errorMessage);
             }
 
             const data = await res.json();
+            console.log('[Frontend] Analysis successful:', data);
             setAnalysisResult(data);
 
             // Attempt to save to evidence_history (if the SQL table exists)
             try {
                 const { supabase } = await import('../lib/supabase');
-                await supabase.from('evidence_history').insert([{
-                    user_id: (await supabase.auth.getUser()).data.user?.id,
-                    file_name: mediaFile.name,
-                    crime_type: data.crimeType,
-                    fault: data.fault,
-                    reasoning: data.reasoning,
-                    ipc_sections: data.ipcSections,
-                    file_url: data.fileUrl
-                }]);
+                const userResult = await supabase.auth.getUser();
+                if (userResult.data.user?.id) {
+                    await supabase.from('evidence_history').insert([{
+                        user_id: userResult.data.user.id,
+                        file_name: mediaFile.name,
+                        crime_type: data.crimeType,
+                        fault: data.fault,
+                        reasoning: data.reasoning,
+                        ipc_sections: data.ipcSections,
+                        file_url: data.fileUrl
+                    }]);
+                    console.log('[Frontend] Saved to evidence history');
+                }
             } catch (saveErr) {
-                console.warn("Evidence history table might not exist yet:", saveErr);
+                console.warn("[Frontend] Evidence history table might not exist yet:", saveErr);
+                // Don't fail the analysis if we can't save to database
             }
 
         } catch (err: any) {
-            console.error("Evidence Analysis Error:", err);
-            setError(err.message || "Failed to analyze evidence. This could be due to a server connection issue or an inactive API key.");
-            setFile(null); // Reset the file so the Dropzone UI returns and shows the error!
+            console.error("[Frontend] Evidence Analysis Error:", err);
+            setError(err.message || "Failed to analyze evidence. Please check your internet connection and try again.");
+            setFile(null); // Reset the file so the Dropzone UI returns and shows the error
         } finally {
             setIsAnalyzing(false);
         }
@@ -111,7 +146,7 @@ export default function EvidenceAnalysis({ onDraftFIR }: EvidenceAnalysisProps) 
                     <motion.div
                         key="dropzone"
                         initial={{ opacity: 0, scale: 0.95 }}
-                        animate={{ opacity: 1, scale: 1 }}
+                        animate={{ opacity: 1, scale: 0.95 }}
                         exit={{ opacity: 0, scale: 0.95 }}
                     >
                         <div

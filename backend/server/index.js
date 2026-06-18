@@ -25,7 +25,7 @@ const uploadsDir = path.join(__dirname, 'public', 'uploads');
 if (!fs.existsSync(uploadsDir)) {
     fs.mkdirSync(uploadsDir, { recursive: true });
 }
-app.use('/uploads', express.static(uploadsDir));
+app.use('/api/uploads', express.static(uploadsDir));
 
 // Error handler for Multer limits
 const handleMulterError = (err, req, res, next) => {
@@ -100,45 +100,69 @@ app.post('/analyze-fir', upload.single('data'), async (req, res) => {
             const pdfData = await pdfParse(req.file.buffer);
             extractedText = pdfData.text;
             console.log("PDF Text Extracted, length:", extractedText.length);
+            
+            // Validate that PDF extraction was successful
+            if (!extractedText || extractedText.trim().length === 0) {
+                console.error("PDF Parsing Warning: No text content extracted");
+                return res.status(400).json({ 
+                    error: "The PDF file appears to be empty or unreadable. Please ensure it's a valid, non-encrypted PDF with text content.",
+                    code: "EMPTY_PDF"
+                });
+            }
+            
+            if (extractedText.length < 100) {
+                console.warn("PDF Warning: Very short extracted text (" + extractedText.length + " chars) - may not be a valid FIR");
+            }
         } catch (pdfError) {
             console.error("PDF Parsing Error:", pdfError);
-            return res.status(500).json({ error: "Failed to parse PDF text." });
+            return res.status(500).json({ 
+                error: "Failed to parse the PDF file. It may be corrupted, encrypted, or in an unsupported format. Please upload a readable PDF file.",
+                code: "PDF_PARSING_ERROR"
+            });
         }
 
         const prompt = `
-        You are a strict legal document validator. 
-        Your primary role is to identify if the provided text is an official Indian Police First Information Report (FIR).
+        You are a legal document validator specializing in Indian Police FIRs (First Information Reports).
+        Your job is to extract information from FIR documents, NOT to reject them for missing fields.
         
-        STRICT VALIDATION RULES:
-        1. If the text does not contain "FIRST INFORMATION REPORT", "FIR No.", "Police Station", or "Under Section", it is NOT an FIR.
-        2. If the text is an offer letter, resume, invoice, or any non-legal document, it is NOT an FIR.
-        3. If it is NOT an FIR, return ONLY: { "isFIR": false, "error": "This document is not a valid FIR. Please upload an official First Information Report PDF." }
+        VALIDATION RULES FOR FIR DETECTION:
+        1. A valid FIR MUST have: a FIR number/Case number AND a Police Station name
+        2. IPC sections are OPTIONAL - extract them if present, but don't reject the FIR if missing
+        3. Only return isFIR: false if the document is clearly NOT a police FIR (e.g., it's a complaint letter, invitation, advertisement, etc.)
+        4. Accept variations in format, layout, and language (handwritten, typed, partial scans, etc.)
+        5. CRITICAL: If you find a FIR number, ALWAYS extract it. NEVER use "Unknown" or "N/A" for the firNumber.
 
-        If it IS an FIR:
-        1. Extract all details into the specified JSON format.
-        2. "firNumber" MUST be the actual number (e.g., 123/2024). If you cannot find a real FIR number, set isFIR to false.
-        3. "isFIR" MUST be true.
-
-        JSON FORMAT:
+        If it IS a valid FIR (has FIR number + Police Station), extract ALL available details into this JSON:
         {
             "isFIR": true,
-            "firNumber": "Specific FIR No/Year",
-            "incidentDate": "Full date and time of incident",
-            "location": "Exact place of occurrence",
-            "policeStation": "Police Station name",
-            "sections": ["List of IPC/Act sections e.g. 302, 34"],
-            "incidentSummary": "Detailed narrative summary",
-            "accused": ["Full names"],
-            "witnesses": ["Full names"],
-            "complainant": "Full name",
-            "evidence": [{ "type": "Physical/Documentary", "item": "Description" }],
-            "ipcProvisions": ["Detailed mapping"],
-            "legalStrategy": ["Strategic advice"],
-            "defenseStrategy": ["Defense points"],
-            "timeline": [{ "time": "Date/Time", "event": "Event" }]
+            "firNumber": "The actual FIR number found (e.g., 123/2024, ABC123, Case-456)",
+            "incidentDate": "Date and time of incident, or empty string if not found",
+            "location": "Exact place of occurrence, or empty string if not found",
+            "policeStation": "Police Station name where FIR was registered",
+            "sections": ["IPC sections if found (e.g., 302, 34), or empty array if not found"],
+            "incidentSummary": "Narrative summary of the incident, or empty string if not found",
+            "accused": ["Names of accused persons, or empty array if not found"],
+            "witnesses": ["Names of witnesses, or empty array if not found"],
+            "complainant": "Name of complainant or FIR informant, or empty string if not found",
+            "evidence": ["Evidence items mentioned, or empty array if not found"],
+            "ipcProvisions": ["Applicable IPC provisions, or empty array if not found"],
+            "legalStrategy": ["Key strategic points based on the FIR, or empty array"],
+            "defenseStrategy": ["Potential defense angles based on facts, or empty array"],
+            "timeline": ["Timeline events with dates if available, or empty array"]
         }
 
-        RETURN ONLY JSON.
+        If it is NOT a valid FIR (clearly not a police report), return ONLY:
+        {
+            "isFIR": false,
+            "error": "Specific reason why this is not an FIR document"
+        }
+
+        IMPORTANT RULES:
+        - Always return valid JSON only. No markdown, no explanations.
+        - If a field cannot be found, use empty string "" for text fields or empty array [] for array fields.
+        - NEVER return "N/A", "Unknown", "Not available", or "Not found" - use empty strings instead.
+        - If you find a FIR number but it's partially visible, extract what you can see.
+        - Be lenient with format variations - FIRs can look very different.
 
         TEXT TO ANALYZE:
         ${extractedText}
@@ -153,22 +177,93 @@ app.post('/analyze-fir', upload.single('data'), async (req, res) => {
 
         console.log("Raw AI response received.");
 
-        // Parse JSON response
-        const data = JSON.parse(text);
+        // Parse JSON response safely
+        let data;
+        try {
+            const cleanedText = text.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+            data = JSON.parse(cleanedText);
+        } catch (parseError) {
+            console.error("JSON Parsing Error:", parseError, "Raw response:", text.substring(0, 200));
+            return res.status(500).json({
+                error: "Failed to process AI analysis. The response was malformed. Please try again.",
+                code: "AI_RESPONSE_ERROR"
+            });
+        }
 
-        // Secondary Validation: If AI was too "helpful" but fields are empty
-        const hasFirKeywords = extractedText.toLowerCase().includes('fir') || extractedText.toLowerCase().includes('police');
-        const hasValidNumber = data.firNumber && data.firNumber !== "N/A" && data.firNumber !== "Unknown";
-
-        if (data.isFIR === false || !hasValidNumber || (!hasFirKeywords && data.isFIR)) {
-            console.log("Validation Failed: Document rejected as non-FIR.");
+        // Validate JSON structure
+        if (!data || typeof data !== 'object') {
+            console.log("Validation Failed: Response is not a valid object");
             return res.status(400).json({
-                error: "The uploaded document does not appear to be a valid FIR. Ensure it contains a Case/FIR number and Police Station details.",
+                error: "Invalid analysis response. Please upload a valid FIR document.",
+                code: "INVALID_RESPONSE"
+            });
+        }
+
+        // If AI determined it's not a valid FIR, trust that decision
+        if (data.isFIR === false) {
+            console.log("Validation Failed: AI determined document is not a valid FIR.", data.error);
+            return res.status(400).json({
+                error: data.error || "This document does not appear to be a valid FIR. Please ensure it contains a Case/FIR number and Police Station details.",
                 code: "INVALID_DOCUMENT"
             });
         }
 
-        console.log("Analysis successful. FIR Number:", data.firNumber);
+        // If it's marked as FIR, validate it has critical fields
+        if (data.isFIR !== true) {
+            console.log("Validation Failed: isFIR field is missing or false");
+            return res.status(400).json({
+                error: "Document validation failed. Please upload a valid FIR document.",
+                code: "VALIDATION_FAILED"
+            });
+        }
+
+        // Check for required fields (FIR number and Police Station are essential)
+        if (!data.firNumber || data.firNumber === "" || data.firNumber === "N/A" || data.firNumber === "Unknown") {
+            console.log("Validation Failed: No valid FIR number found", data);
+            return res.status(400).json({
+                error: "Could not identify a valid FIR number in the document. Please ensure the document clearly shows the Case/FIR number.",
+                code: "NO_FIR_NUMBER"
+            });
+        }
+
+        if (!data.policeStation || data.policeStation === "" || data.policeStation === "N/A") {
+            console.log("Validation Failed: No police station found", data);
+            return res.status(400).json({
+                error: "Could not identify the Police Station from the document. Please ensure it's clearly stated in the FIR.",
+                code: "NO_POLICE_STATION"
+            });
+        }
+
+        // IPC sections are OPTIONAL - don't reject if missing
+        if (!data.sections) {
+            data.sections = [];
+        }
+        if (!data.accused) {
+            data.accused = [];
+        }
+        if (!data.witnesses) {
+            data.witnesses = [];
+        }
+        if (!data.evidence) {
+            data.evidence = [];
+        }
+        if (!data.timeline) {
+            data.timeline = [];
+        }
+
+        // Additional safety: check if it actually looks like a FIR
+        const lowerText = extractedText.toLowerCase();
+        const hasFirIndicators = lowerText.includes('fir') || lowerText.includes('police') || lowerText.includes('case') || lowerText.includes('accused');
+        
+        if (!hasFirIndicators) {
+            console.log("Validation Warning: Document lacks typical FIR keywords");
+            return res.status(400).json({
+                error: "The document does not appear to be a valid Police FIR. Please check and try again.",
+                code: "INVALID_DOCUMENT"
+            });
+        }
+
+        console.log("✅ Analysis successful. FIR Number:", data.firNumber, "| Police Station:", data.policeStation);
         res.json(data);
 
     } catch (err) {
@@ -183,27 +278,56 @@ app.post('/analyze-fir', upload.single('data'), async (req, res) => {
 app.post('/analyze-evidence', upload.single('media'), async (req, res) => {
     try {
         if (!req.file) {
+            console.error('No file received for evidence analysis');
             return res.status(400).json({ error: 'No media uploaded' });
         }
 
-        const prompt = `
-        Analyze this image as potential evidence. Return ONLY a pure JSON object in this exact format:
-        {
-            "crimeType": "Type of crime or accident identified",
-            "fault": "Who appears to be at fault based on the visual evidence",
-            "reasoning": "Detailed visual reasoning for this conclusion",
-            "ipcSections": ["Relevant IPC Section 1", "Relevant IPC Section 2"]
-        }`;
+        // Validate file type
+        const validTypes = ['image/png', 'image/jpeg', 'image/jpg', 'video/mp4', 'video/quicktime', 'video/webm'];
+        if (!validTypes.includes(req.file.mimetype)) {
+            console.error('Invalid file type:', req.file.mimetype);
+            return res.status(400).json({ 
+                error: `Unsupported file type: ${req.file.mimetype}. Please upload MP4, MOV, WEBM, JPG, or PNG.`,
+                code: "INVALID_FILE_TYPE"
+            });
+        }
 
-        // Use Gemini because it natively supports image and video analysis
+        console.log(`[Evidence] Processing file: ${req.file.originalname} (${req.file.size} bytes, type: ${req.file.mimetype})`);
+
+        // Check Gemini API key
         if (!process.env.GEMINI_API_KEY) {
             throw new Error("GEMINI_API_KEY is missing. Required for visual/video evidence analysis.");
         }
 
         const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-        
         const modelName = "gemini-2.5-flash";
-        console.log(`[Evidence] Processing with Gemini model: ${modelName}...`);
+        
+        const prompt = `You are a forensic evidence analyzer for Indian criminal law. Analyze this image or video footage as potential evidence.
+
+ANALYZE FOR:
+1. Type of incident (accident, crime, property damage, assault, etc.)
+2. Who appears to be at fault based on visual evidence
+3. Detailed observations from the visual evidence
+4. Relevant IPC sections that might apply
+
+RESPOND ONLY WITH VALID JSON in this exact format:
+{
+    "crimeType": "Specific type of crime or accident observed",
+    "fault": "Clear description of who appears to be at fault and why",
+    "reasoning": "Detailed visual analysis including timestamps, objects, positions, behaviors observed",
+    "ipcSections": ["Relevant IPC Section 304 for death", "Section 337 for injury", "Section 379 for theft", etc.]
+}
+
+BE SPECIFIC:
+- Describe what you actually see in the video/image
+- Identify parties involved and their actions
+- Note timestamps if this is video evidence
+- Be objective and fact-based
+- Include relevant injury/damage descriptions
+- Return empty array for ipcSections if no clear sections apply`;
+
+        console.log(`[Evidence] Calling Gemini (${modelName}) for evidence analysis...`);
+        
         const model = genAI.getGenerativeModel({ 
             model: modelName,
             generationConfig: { responseMimeType: "application/json" }
@@ -219,28 +343,68 @@ app.post('/analyze-evidence', upload.single('media'), async (req, res) => {
             }
         ]);
         
-        if (!response) {
-            throw new Error(`Gemini model failed to process evidence.`);
+        if (!response || !response.response) {
+            throw new Error(`Gemini model failed to process the evidence. Model returned empty response.`);
         }
         
         const responseText = response.response.text();
-        const cleanedText = responseText.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
-
-        const data = JSON.parse(cleanedText);
+        console.log('[Evidence] Raw Gemini response received, length:', responseText.length);
         
-        // Save file locally for playback
-        const fileExt = path.extname(req.file.originalname);
-        const uniqueName = `${Date.now()}-${Math.round(Math.random() * 1E9)}${fileExt}`;
-        const finalPath = path.join(uploadsDir, uniqueName);
-        fs.writeFileSync(finalPath, req.file.buffer);
-        data.fileUrl = `/api/uploads/${uniqueName}`;
+        // Parse JSON response safely
+        let data;
+        try {
+            const cleanedText = responseText.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+            data = JSON.parse(cleanedText);
+        } catch (parseError) {
+            console.error('[Evidence] JSON Parse Error:', parseError, 'Raw response:', responseText.substring(0, 300));
+            return res.status(500).json({ 
+                error: "Failed to parse AI analysis response. Please try again.",
+                code: "AI_RESPONSE_ERROR"
+            });
+        }
 
-        console.log("Evidence analyzed successfully.");
+        // Validate response structure
+        if (!data || typeof data !== 'object') {
+            console.error('[Evidence] Invalid response structure');
+            return res.status(500).json({ 
+                error: "Invalid analysis response structure.",
+                code: "INVALID_RESPONSE"
+            });
+        }
+
+        // Ensure required fields exist
+        if (!data.crimeType) data.crimeType = "Unknown incident";
+        if (!data.fault) data.fault = "Cannot determine from visual evidence";
+        if (!data.reasoning) data.reasoning = "Visual analysis incomplete";
+        if (!data.ipcSections) data.ipcSections = [];
+
+        // Ensure ipcSections is an array
+        if (!Array.isArray(data.ipcSections)) {
+            data.ipcSections = [];
+        }
+
+        // Save file locally for playback
+        try {
+            const fileExt = path.extname(req.file.originalname);
+            const uniqueName = `${Date.now()}-${Math.round(Math.random() * 1E9)}${fileExt}`;
+            const finalPath = path.join(uploadsDir, uniqueName);
+            fs.writeFileSync(finalPath, req.file.buffer);
+            data.fileUrl = `/api/uploads/${uniqueName}`;
+            console.log('[Evidence] File saved to:', finalPath);
+        } catch (saveErr) {
+            console.warn('[Evidence] Failed to save file locally:', saveErr.message);
+            data.fileUrl = null; // Don't fail the analysis if we can't save the file
+        }
+
+        console.log('✅ Evidence analyzed successfully. Crime Type:', data.crimeType);
         res.json(data);
         
     } catch (err) {
-        console.error("Error in Evidence analysis:", err);
-        res.status(500).json({ error: "Failed to process visual evidence: " + err.message });
+        console.error("[Evidence Analysis Error]:", err.message);
+        res.status(500).json({ 
+            error: "Failed to process visual evidence: " + (err.message || "Unknown error"),
+            code: "ANALYSIS_ERROR"
+        });
     }
 });
 
